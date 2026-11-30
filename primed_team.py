@@ -36,11 +36,12 @@ BRIEF_TO = [e.strip() for e in os.environ.get("PRIMED_BRIEF_TO", "kendallwdavis1
 ACT_MAIN = "act_5422851404498967"      # Ezio's, read only
 ACT_BACKUP = "act_1692097901857740"    # ours, guarded writes
 PAGE_ID = os.environ.get("PRIMED_TEAM_PAGE_ID", "109574424155558")
+PAGE_IDS = ("109574424155558", "1452276027959465")   # old Financement Canadien + new Primed Loans Page (all live forms)
 GRAPH = "https://graph.facebook.com/v21.0"
 GHL = "https://services.leadconnectorhq.com"
 LAUNCH_DATE = "2026-09-01"
-QUAL_TAGS = ("sent agreement", "awaiting offer", "offer presented", "funded", "funded new")
-QUAL_RE = re.compile(r"sent agreement|awaiting offer|offer presented|offer accepted|offer received|funded", re.I)
+QUAL_TAGS = ("awaiting offer", "offer presented", "funded", "funded new")
+QUAL_RE = re.compile(r"awaiting offer|offer presented|offer accepted|offer received|funded", re.I)
 LOST_FIELD = "ehzd7CHVdeQfLd8Zi3rK"
 
 DEFAULT_RULES = {
@@ -161,21 +162,32 @@ def pull_meta():
                         ("launch", {"time_range": json.dumps({"since": LAUNCH_DATE, "until": datetime.date.today().isoformat()})})):
             d[lab] = mpaged(f"{actid}/insights", level="ad", fields=INS, limit=500, **pr)
         out[label] = d
-    # form leads since launch (both forms + rules form) for the phone join
-    pt = mget(PAGE_ID, fields="access_token").get("access_token")
-    forms = {"1506542010608184", "1548218153233288", "1776608493378151", "1980616509306823"}   # Ezio's, Facebook 2, filtered, 3Q
-    if rules().get("form_id"): forms.add(str(rules()["form_id"]))
-    leads = []
-    for f in forms:
-        url = f"{GRAPH}/{f}/leads"; params = {"fields": "id,created_time,ad_id,adset_id,campaign_id,form_id,field_data", "limit": 500, "access_token": pt}
-        while True:
+    # form leads since launch for the phone join. Every form on BOTH Pages (old "Financement Canadien" and the new
+    # Primed Loans Page, where all v3 / DQ / Form 2 rebuild forms live since Nov 21), found automatically, so new forms
+    # never fall out of the join again (Nov 30 fix: the old hard-coded list missed every live form).
+    leads, seen = [], set()
+    for page in PAGE_IDS:
+        pt = mget(page, fields="access_token").get("access_token")
+        if not pt: log(f"no page token for {page}"); continue
+        forms, url, params = set(), f"{GRAPH}/{page}/leadgen_forms", {"fields": "id", "limit": 200, "access_token": pt}   # needs the Page token
+        while url:
             j = requests.get(url, params=params, timeout=120).json()
-            if "error" in j: break
-            rows = j.get("data", []); leads += [r for r in rows if r["created_time"] >= LAUNCH_DATE]
-            if rows and rows[-1]["created_time"] < LAUNCH_DATE: break
-            nxt = (j.get("paging") or {}).get("next")
-            if not nxt: break
-            url, params = nxt, None
+            if "error" in j: log(f"leadgen_forms {page}: {j['error'].get('message')}"); break
+            forms |= {str(x["id"]) for x in j.get("data", [])}
+            url, params = (j.get("paging") or {}).get("next"), None
+        if rules().get("form_id"): forms.add(str(rules()["form_id"]))
+        for f in forms - seen:
+            seen.add(f)
+            url = f"{GRAPH}/{f}/leads"; params = {"fields": "id,created_time,ad_id,adset_id,campaign_id,form_id,field_data", "limit": 500, "access_token": pt}
+            while True:
+                j = requests.get(url, params=params, timeout=120).json()
+                if "error" in j: break
+                rows = j.get("data", []); leads += [r for r in rows if r["created_time"] >= LAUNCH_DATE]
+                if rows and rows[-1]["created_time"] < LAUNCH_DATE: break
+                nxt = (j.get("paging") or {}).get("next")
+                if not nxt: break
+                url, params = nxt, None
+    log(f"form leads: {len(leads)} from {len(seen)} forms on {len(PAGE_IDS)} pages")
     out["form_leads"] = leads
     return out
 
