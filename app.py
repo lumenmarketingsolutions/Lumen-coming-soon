@@ -1,5 +1,6 @@
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for, make_response
 import os, sqlite3, datetime, uuid, json, threading, requests, csv, io, time, base64, re, hashlib
+import harker_shopify
 from email.mime.text import MIMEText
 import phorest as mane_phorest  # Mane → Phorest client sync (no-op if env vars unset)
 
@@ -1654,6 +1655,14 @@ def harker_contact():
     if tags:
         subj += f" · {tags}"
     send_email(NOTIFY_EMAIL, subj, body)
+
+    # Add the lead to Harker's Shopify customer list (email marketing), tagged by source.
+    lead_tags = ["Website Inquiry"]
+    if "winter" in offer.lower():
+        lead_tags.append("Winter Offer")
+    if interest:
+        lead_tags.append(f"Interest: {interest}"[:40])
+    harker_shopify.upsert_lead_async(email=email, name=name, phone=phone, tags=lead_tags)
 
     resp = jsonify({"ok": True})
     resp.headers["Access-Control-Allow-Origin"] = _harker_cors_origin()
