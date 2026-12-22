@@ -64,7 +64,8 @@ FIRST_TEXT_DEFAULT = "Hey {first}, it's Kendall from Lumen Marketing Solutions. 
 PHOENIX_FORMS = {"2425443864870699", "1531765508865481", "1716142946552158"}  # v1, v2, v3 (live)
 PHOENIX_TAGS = ["meta lead form", "phoenix landscapers"]
 PHOENIX_TZ = "America/Phoenix"
-PHOENIX_PIPELINE = "SIdw3iRc9iSN3x8x5SsQ"  # "Lumen Website" pipeline, first stage = New Lead
+PHOENIX_PIPELINE = "SIdw3iRc9iSN3x8x5SsQ"  # "Lumen Website" pipeline
+PHOENIX_STAGE_NAME = "Lumen Ad - New Lead"  # stage added Dec 23 2026, right after New Lead
 _PHX_KEYS = {  # option keys -> labels, in case Meta returns keys instead of labels
     "work_0": "Patios, walls and hardscape", "work_1": "Landscape design and install", "work_2": "Mowing and maintenance",
     "work_3": "I don't own a landscape company",
@@ -290,8 +291,9 @@ def _process_phoenix(leadgen_id):
                 p = _ghl("GET", "/opportunities/pipelines", loc, version="2021-07-28", params={"locationId": loc}).json()
                 pl = next((x for x in p.get("pipelines", []) if x.get("id") == PHOENIX_PIPELINE), None)
                 if pl and pl.get("stages"):
+                    stage = next((st["id"] for st in pl["stages"] if st.get("name") == PHOENIX_STAGE_NAME), pl["stages"][0]["id"])
                     _ghl("POST", "/opportunities/", loc, version="2021-07-28", json={
-                        "locationId": loc, "pipelineId": PHOENIX_PIPELINE, "pipelineStageId": pl["stages"][0]["id"],
+                        "locationId": loc, "pipelineId": PHOENIX_PIPELINE, "pipelineStageId": stage,
                         "contactId": cid, "name": f"{name} ({company or 'Phoenix landscaper'})", "status": "open",
                         "source": "Meta lead form"})
             except Exception as e:
