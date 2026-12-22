@@ -59,6 +59,34 @@ def _tz_for_phone(phone):
 
 FIRST_TEXT_DEFAULT = "Hey {first}, it's Kendall from Lumen Marketing Solutions. Just saw your form come through. I help contractors get more leads and reply to every one of them in under a minute. Got 10 minutes today for a quick call?"
 
+# Phoenix landscapers campaign (Dec 2026): our own form, no GHL Facebook sync, so we create the contact,
+# email Kendall and send the first text ourselves. Texts only go out 8am to 8pm Phoenix time.
+PHOENIX_FORMS = {"2425443864870699"}
+PHOENIX_TAGS = ["meta lead form", "phoenix landscapers"]
+PHOENIX_TZ = "America/Phoenix"
+PHOENIX_PIPELINE = "SIdw3iRc9iSN3x8x5SsQ"  # "Lumen Website" pipeline, first stage = New Lead
+_PHX_KEYS = {  # option keys -> labels, in case Meta returns keys instead of labels
+    "work_0": "Patios, walls and hardscape", "work_1": "Landscape design and install", "work_2": "Mowing and maintenance",
+    "work_3": "I don't own a landscape company",
+    "job_size_0": "Under $2,000", "job_size_1": "$2,000 to $10,000", "job_size_2": "$10,000 to $30,000", "job_size_3": "Over $30,000",
+    "headache_0": "Estimates that go nowhere", "headache_1": "Junk or shared leads", "headache_2": "Too many small jobs",
+    "headache_3": "Not enough work coming in", "headache_4": "Finding workers",
+    "capacity_0": "Yes", "capacity_1": "Maybe", "capacity_2": "No, we're full",
+}
+_PHX_HEADACHE = {
+    "Estimates that go nowhere": "estimates that go nowhere",
+    "Junk or shared leads": "junk and shared leads",
+    "Too many small jobs": "too many small jobs",
+    "Not enough work coming in": "getting more work coming in",
+    "Finding workers": "finding good guys to hire",
+}
+PHX_TEXT = ("Hey {first}, it's Kendall from Lumen Marketing. You filled out my form about {headache}. "
+            "I used to run a landscape company so I get it. Got 10 minutes today or tomorrow for a quick call? "
+            "Reply STOP to opt out.")
+PHX_TEXT_DEFAULT = ("Hey {first}, it's Kendall from Lumen Marketing. Just saw your form come through. "
+                    "I used to run a landscape company and now I help landscapers get more jobs. "
+                    "Got 10 minutes today or tomorrow for a quick call? Reply STOP to opt out.")
+
 
 # ─── Webhook verification (Meta GET handshake) ───────────────────────────────
 
@@ -88,6 +116,8 @@ def receive():
                     threading.Thread(
                         target=_process_lead, args=(leadgen_id,), daemon=True
                     ).start()
+                elif leadgen_id and form_id in PHOENIX_FORMS and _claim_lead(leadgen_id):
+                    threading.Thread(target=_process_phoenix, args=(leadgen_id,), daemon=True).start()
                 elif leadgen_id and form_id in CONTRACTOR_OS_FORMS and _claim_lead(leadgen_id):
                     threading.Thread(
                         target=_tag_sms_consent, args=(leadgen_id,), daemon=True
@@ -184,6 +214,110 @@ def _tag_sms_consent(leadgen_id):
         print(f"[Meta Leads] consent tagging failed for {leadgen_id}: {e}")
 
 
+# ─── Phoenix landscapers ─────────────────────────────────────────────────────
+
+def _phx_in_hours():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    h = datetime.now(ZoneInfo(PHOENIX_TZ)).hour
+    return 8 <= h < 20
+
+
+def _phx_send_text(contact_id, text):
+    from ghl_sms_provider import _ghl
+    loc = os.environ.get("GHL_SMS_LOCATION_ID", "6b4I6ILHBVcWQYlmPj3i")
+    r = _ghl("POST", "/conversations/messages", loc, json={"type": "SMS", "contactId": contact_id, "message": text})
+    print(f"[Meta Leads] Phoenix first text to {contact_id}: HTTP {r.status_code}")
+    return r.ok
+
+
+def _phx_queue(contact_id, text):
+    from ghl_sms_provider import _db
+    with _db() as con:
+        con.execute("CREATE TABLE IF NOT EXISTS phx_pending_texts (contact_id TEXT PRIMARY KEY, text TEXT, created_at REAL)")
+        con.execute("INSERT OR IGNORE INTO phx_pending_texts VALUES (?, ?, strftime('%s','now'))", (contact_id, text))
+
+
+def _phx_send_pending():
+    """Called by the poller: send queued night time texts once it's 8am in Phoenix."""
+    if not _phx_in_hours():
+        return
+    from ghl_sms_provider import _db
+    with _db() as con:
+        con.execute("CREATE TABLE IF NOT EXISTS phx_pending_texts (contact_id TEXT PRIMARY KEY, text TEXT, created_at REAL)")
+        rows = con.execute("SELECT contact_id, text FROM phx_pending_texts").fetchall()
+    for cid, text in rows:
+        if _phx_send_text(cid, text):
+            with _db() as con:
+                con.execute("DELETE FROM phx_pending_texts WHERE contact_id=?", (cid,))
+
+
+def _process_phoenix(leadgen_id):
+    from ghl_sms_provider import _ghl, notify_owner
+    loc = os.environ.get("GHL_SMS_LOCATION_ID", "6b4I6ILHBVcWQYlmPj3i")
+    try:
+        lead = requests.get(f"{GRAPH_BASE}/{leadgen_id}", params={
+            "access_token": ACCESS_TOKEN, "fields": "field_data,created_time,ad_name,adset_name,campaign_name"}, timeout=10).json()
+        if "error" in lead:
+            print(f"[Meta Leads] Graph error for Phoenix lead {leadgen_id}: {lead['error']}")
+            return
+        f = {x["name"]: (x["values"][0] if x.get("values") else "") for x in lead.get("field_data", [])}
+        f = {k: _PHX_KEYS.get(v, v) for k, v in f.items()}
+        name = (f.get("full_name") or "").strip().title() or "(no name)"
+        phone = f.get("phone_number", "")
+        company = f.get("company_name", "")
+        work, size, headache, capacity = f.get("work", ""), f.get("job_size", ""), f.get("headache", ""), f.get("capacity", "")
+        not_owner = work.startswith("I don't own")
+        good = (not not_owner) and work != "Mowing and maintenance" and size != "Under $2,000" and capacity in ("Yes", "Maybe")
+        ad_name = lead.get("ad_name") or "Unknown ad"
+        answers = [("Company", company), ("Work", work), ("Job size", size), ("Headache", headache),
+                   ("Room for work", capacity), ("Good lead?", "YES" if good else "maybe not")]
+        print(f"[Meta Leads] Phoenix lead {leadgen_id}: {name} good={good} not_owner={not_owner}")
+
+        # GHL contact
+        first, _, last = name.partition(" ")
+        tags = PHOENIX_TAGS + (["good lead"] if good else []) + (["not an owner"] if not_owner else [])
+        body = {"locationId": loc, "firstName": first, "lastName": last, "phone": phone, "companyName": company,
+                "source": "Meta lead form: Phoenix landscapers", "timezone": PHOENIX_TZ, "tags": tags}
+        r = _ghl("POST", "/contacts/upsert", loc, version="2021-07-28", json=body)
+        cid = (r.json().get("contact") or {}).get("id") if r.ok else None
+        if not cid:
+            print(f"[Meta Leads] Phoenix GHL upsert failed {r.status_code}: {r.text[:300]}")
+        else:
+            note = "Meta lead form (Phoenix landscapers)\n" + "\n".join(f"{k}: {v}" for k, v in answers) + f"\nAd: {ad_name}"
+            _ghl("POST", f"/contacts/{cid}/notes", loc, version="2021-07-28", json={"body": note})
+            try:
+                p = _ghl("GET", "/opportunities/pipelines", loc, version="2021-07-28", params={"locationId": loc}).json()
+                pl = next((x for x in p.get("pipelines", []) if x.get("id") == PHOENIX_PIPELINE), None)
+                if pl and pl.get("stages"):
+                    _ghl("POST", "/opportunities/", loc, version="2021-07-28", json={
+                        "locationId": loc, "pipelineId": PHOENIX_PIPELINE, "pipelineStageId": pl["stages"][0]["id"],
+                        "contactId": cid, "name": f"{name} ({company or 'Phoenix landscaper'})", "status": "open",
+                        "source": "Meta lead form"})
+            except Exception as e:
+                print(f"[Meta Leads] Phoenix opportunity failed: {e}")
+
+        # First text (not to people who say they don't own a landscape company)
+        texted = "no (not an owner)" if not_owner else "no (GHL contact failed)"
+        if cid and not not_owner and phone:
+            fn = first or "there"
+            h = _PHX_HEADACHE.get(headache)
+            text = PHX_TEXT.format(first=fn, headache=h) if h else PHX_TEXT_DEFAULT.format(first=fn)
+            if _phx_in_hours():
+                texted = "yes, just now" if _phx_send_text(cid, text) else "FAILED, text them yourself"
+            else:
+                _phx_queue(cid, text)
+                texted = "queued for 8am Phoenix time"
+        answers.append(("First text", texted))
+
+        _send_email(name=name, phone=phone or "(no phone)", business=company or work or "(not provided)",
+                    ad_name=ad_name, leadgen_id=leadgen_id, extra=answers,
+                    subject=f"{'GOOD ' if good else ''}Phoenix lead: {name}{' (' + company + ')' if company else ''}")
+        notify_owner(f"New Phoenix landscaper lead{' (GOOD)' if good else ''}: {name} {phone} {company}. {work}, {size}, {headache}. Text: {texted}")
+    except Exception as e:
+        print(f"[Meta Leads] Phoenix lead {leadgen_id} failed: {e}")
+
+
 # ─── Contractor OS poller ────────────────────────────────────────────────────
 # Meta's leadgen webhook for this page is delivered to another app's endpoint, so it never reaches us.
 # Poll both forms instead; each lead is handled once (dedupe table in ghl_sms.db, shared with the webhook path).
@@ -198,6 +332,17 @@ def _claim_lead(leadgen_id):
 
 
 def _poll_once(seed=False):
+    for form_id in PHOENIX_FORMS:
+        r = requests.get(f"{GRAPH_BASE}/{form_id}/leads",
+                         params={"access_token": ACCESS_TOKEN, "fields": "id", "limit": 25}, timeout=10).json()
+        if "error" in r:
+            print(f"[Meta Leads] poll error on Phoenix form {form_id}: {r['error'].get('message')}")
+            continue
+        for lead in r.get("data", []):
+            if _claim_lead(lead["id"]) and not seed:
+                print(f"[Meta Leads] poller picked up Phoenix lead {lead['id']}")
+                threading.Thread(target=_process_phoenix, args=(lead["id"],), daemon=True).start()
+    _phx_send_pending()
     for form_id in CONTRACTOR_OS_FORMS:
         r = requests.get(f"{GRAPH_BASE}/{form_id}/leads",
                          params={"access_token": ACCESS_TOKEN, "fields": "id", "limit": 25}, timeout=10).json()
@@ -233,7 +378,7 @@ def start_contractor_poller():
 
 # ─── Email notification ───────────────────────────────────────────────────────
 
-def _send_email(*, name, phone, business, ad_name, leadgen_id):
+def _send_email(*, name, phone, business, ad_name, leadgen_id, extra=None, subject=None):
     if not RESEND_API_KEY:
         print("[Meta Leads] RESEND_API_KEY not set — skipping email")
         return
@@ -246,6 +391,15 @@ def _send_email(*, name, phone, business, ad_name, leadgen_id):
     else:
         phone_tel = digits or phone
 
+    import html as _h
+    extra_html = ""
+    if extra:
+        rows = "".join(f'<tr><td style="padding:6px 0;color:#5C5C5C;width:120px;">{_h.escape(k)}</td>'
+                       f'<td style="font-weight:600;">{_h.escape(str(v or "-"))}</td></tr>' for k, v in extra)
+        extra_html = ('<tr><td style="padding:24px 32px 0;"><div style="font-size:11px;letter-spacing:0.22em;'
+                      'text-transform:uppercase;color:#1a1a1a;font-weight:700;margin-bottom:10px;opacity:0.5;">Answers</div>'
+                      f'<table cellpadding="0" cellspacing="0" border="0" width="100%" style="font-size:14px;">{rows}</table></td></tr>')
+    name, business = _h.escape(name), _h.escape(business)
     html = f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"></head>
 <body style="margin:0;padding:0;background:#f4f1ec;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#1A1A1A;">
@@ -271,6 +425,7 @@ def _send_email(*, name, phone, business, ad_name, leadgen_id):
   </table>
 </td></tr>
 
+{extra_html}
 <tr><td style="padding:20px 32px 0;">
   <a href="tel:{phone_tel}" style="display:inline-block;background:#1a1a1a;color:#fff;text-decoration:none;padding:14px 24px;border-radius:10px;font-weight:600;font-size:14px;margin-right:8px;margin-bottom:8px;">Call them</a>
   <a href="sms:{phone_tel}" style="display:inline-block;background:#fff;color:#1a1a1a;text-decoration:none;padding:12.5px 22.5px;border-radius:10px;font-weight:600;font-size:14px;border:1.5px solid #1a1a1a;margin-bottom:8px;">Text them</a>
@@ -291,7 +446,7 @@ def _send_email(*, name, phone, business, ad_name, leadgen_id):
 </table></td></tr></table>
 </body></html>"""
 
-    subject = f"New Lead — {name} — {business}"
+    subject = subject or f"New Lead — {name} — {business}"
     payload = {
         "from": NOTIFY_FROM,
         "to": [NOTIFY_EMAIL],
