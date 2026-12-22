@@ -66,6 +66,14 @@ PHOENIX_TAGS = ["meta lead form", "phoenix landscapers"]
 PHOENIX_TZ = "America/Phoenix"
 PHOENIX_PIPELINE = "SIdw3iRc9iSN3x8x5SsQ"  # "Lumen Website" pipeline
 PHOENIX_STAGE_ID = "895de92a-5494-47f3-905b-e54ad4c0bee4"  # "Lumen Ad - New Lead", added Dec 23 2026 after New Lead
+PHOENIX_BOOKED_STAGE_ID = "082971e9-a046-4b45-95f0-9baa158935d3"  # "Call Booked"
+# AI speed-to-lead call (Retell). Only forms whose consent covers automated calls (v2, v3).
+PHX_CALL_FORMS = {"1531765508865481", "1716142946552158"}
+PHX_RETELL_AGENT = os.environ.get("PHX_RETELL_AGENT", "agent_51a401a7608d08fdd08260b6da")  # "Lumen Phoenix Inbound Leads (John)"
+PHX_RETELL_FROM = os.environ.get("PHX_RETELL_FROM", "+12082474915")
+PHX_CALL_DELAY_S = 60
+PHX_CALENDAR = "KAu6wku82FcqXDWSYTTP"   # Lumen Strategy Call
+PHX_CAL_USER = "vMYChDylUdK0pm0Djqd1"
 _PHX_KEYS = {  # option keys -> labels, in case Meta returns keys instead of labels
     "work_0": "Patios, walls and hardscape", "work_1": "Landscape design and install", "work_2": "Mowing and maintenance",
     "work_3": "I don't own a landscape company",
@@ -253,12 +261,75 @@ def _phx_send_pending():
                 con.execute("DELETE FROM phx_pending_texts WHERE contact_id=?", (cid,))
 
 
+def _phx_e164(phone):
+    d = "".join(c for c in phone or "" if c.isdigit())
+    if len(d) == 10:
+        return "+1" + d
+    if len(d) == 11 and d.startswith("1"):
+        return "+" + d
+    return None
+
+
+def _phx_place_call(info):
+    """Start the Retell call now. info: contact_id, phone, first_name, company_name, work, job_size, headache, capacity."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    key = os.environ.get("RETELL_API_KEY", "")
+    if not key:
+        print("[Meta Leads] Phoenix AI call skipped: RETELL_API_KEY not set")
+        return False
+    if not _phx_in_hours():
+        _phx_queue_call(info)
+        return False
+    v = {k: info.get(k) or "unknown" for k in ("first_name", "company_name", "work", "job_size", "headache", "capacity")}
+    v["today"] = datetime.now(ZoneInfo(PHOENIX_TZ)).strftime("%A, %B %-d, %Y")
+    try:
+        r = requests.post("https://api.retellai.com/v2/create-phone-call", timeout=15,
+                          headers={"Authorization": f"Bearer {key}"},
+                          json={"from_number": PHX_RETELL_FROM, "to_number": info["phone"],
+                                "override_agent_id": PHX_RETELL_AGENT, "retell_llm_dynamic_variables": v,
+                                "metadata": {"source": "phoenix_lead", "contact_id": info.get("contact_id", ""),
+                                             "name": info.get("name", ""), "company": info.get("company_name", "")}})
+        print(f"[Meta Leads] Phoenix AI call to {info.get('contact_id')}: HTTP {r.status_code} {r.text[:150]}")
+        return r.ok
+    except Exception as e:
+        print(f"[Meta Leads] Phoenix AI call failed: {e}")
+        return False
+
+
+def _phx_schedule_call(info, delay=PHX_CALL_DELAY_S):
+    t = threading.Timer(delay, _phx_place_call, args=(info,))
+    t.daemon = True
+    t.start()
+
+
+def _phx_queue_call(info):
+    from ghl_sms_provider import _db
+    with _db() as con:
+        con.execute("CREATE TABLE IF NOT EXISTS phx_pending_calls (contact_id TEXT PRIMARY KEY, info TEXT, created_at REAL)")
+        con.execute("INSERT OR IGNORE INTO phx_pending_calls VALUES (?, ?, strftime('%s','now'))",
+                    (info.get("contact_id", ""), json.dumps(info)))
+
+
+def _phx_send_pending_calls():
+    """Morning: call the night time leads, a minute after their text went out."""
+    if not _phx_in_hours():
+        return
+    from ghl_sms_provider import _db
+    with _db() as con:
+        con.execute("CREATE TABLE IF NOT EXISTS phx_pending_calls (contact_id TEXT PRIMARY KEY, info TEXT, created_at REAL)")
+        rows = con.execute("SELECT contact_id, info FROM phx_pending_calls").fetchall()
+        con.execute("DELETE FROM phx_pending_calls")
+    for i, (cid, info) in enumerate(rows):
+        _phx_schedule_call(json.loads(info), delay=PHX_CALL_DELAY_S + i * 20)
+
+
 def _process_phoenix(leadgen_id):
     from ghl_sms_provider import _ghl, notify_owner
     loc = os.environ.get("GHL_SMS_LOCATION_ID", "6b4I6ILHBVcWQYlmPj3i")
     try:
         lead = requests.get(f"{GRAPH_BASE}/{leadgen_id}", params={
-            "access_token": ACCESS_TOKEN, "fields": "field_data,created_time,ad_name,adset_name,campaign_name"}, timeout=10).json()
+            "access_token": ACCESS_TOKEN, "fields": "field_data,created_time,ad_name,adset_name,campaign_name,form_id"}, timeout=10).json()
         if "error" in lead:
             print(f"[Meta Leads] Graph error for Phoenix lead {leadgen_id}: {lead['error']}")
             return
@@ -315,6 +386,23 @@ def _process_phoenix(leadgen_id):
                 texted = "queued for 8am Phoenix time"
         answers.append(("First text", texted))
 
+        # AI call about a minute after the text (only forms whose consent covers automated calls)
+        called = "no"
+        e164 = _phx_e164(phone)
+        if cid and not not_owner and e164 and str(lead.get("form_id")) in PHX_CALL_FORMS:
+            if not os.environ.get("RETELL_API_KEY"):
+                called = "no (RETELL_API_KEY not set on the server)"
+            else:
+                info = {"contact_id": cid, "phone": e164, "name": name, "first_name": first or "there",
+                        "company_name": company, "work": work, "job_size": size, "headache": headache, "capacity": capacity}
+                if _phx_in_hours():
+                    _phx_schedule_call(info)
+                    called = "yes, AI call in about 1 minute"
+                else:
+                    _phx_queue_call(info)
+                    called = "queued for 8am Phoenix time, right after the text"
+        answers.append(("AI call", called))
+
         _send_email(name=name, phone=phone or "(no phone)", business=company or work or "(not provided)",
                     ad_name=ad_name, leadgen_id=leadgen_id, extra=answers,
                     subject=f"{'GOOD ' if good else ''}Phoenix lead: {name}{' (' + company + ')' if company else ''}")
@@ -348,6 +436,7 @@ def _poll_once(seed=False):
                 print(f"[Meta Leads] poller picked up Phoenix lead {lead['id']}")
                 threading.Thread(target=_process_phoenix, args=(lead["id"],), daemon=True).start()
     _phx_send_pending()
+    _phx_send_pending_calls()
     for form_id in CONTRACTOR_OS_FORMS:
         r = requests.get(f"{GRAPH_BASE}/{form_id}/leads",
                          params={"access_token": ACCESS_TOKEN, "fields": "id", "limit": 25}, timeout=10).json()
@@ -474,3 +563,97 @@ def _send_email(*, name, phone, business, ad_name, leadgen_id, extra=None, subje
             print(f"[Meta Leads email] sent for leadgen_id={leadgen_id}")
     except Exception as e:
         print(f"[Meta Leads email] exception: {e}")
+
+
+# ─── Phoenix AI call results (Retell webhook) ─────────────────────────────────
+# Retell posts call events here. We never trust the payload: the call is re-read from Retell's API
+# with our own key, and only calls from the Phoenix agent are handled, once each.
+
+def _phx_ghl_pit(method, path, body=None):
+    pit = os.environ.get("GHL_MK7_PIT", "")
+    return requests.request(method, "https://services.leadconnectorhq.com" + path, json=body, timeout=20,
+                            headers={"Authorization": f"Bearer {pit}", "Version": "2021-07-28", "Accept": "application/json"})
+
+
+def _phx_handle_call(call_id):
+    import html as _h
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from ghl_sms_provider import _db
+    key = os.environ.get("RETELL_API_KEY", "")
+    c = requests.get(f"https://api.retellai.com/v2/get-call/{call_id}", timeout=20,
+                     headers={"Authorization": f"Bearer {key}"}).json()
+    if c.get("agent_id") != PHX_RETELL_AGENT:
+        return
+    with _db() as con:
+        con.execute("CREATE TABLE IF NOT EXISTS phx_calls_done (call_id TEXT PRIMARY KEY, created_at REAL)")
+        if con.execute("INSERT OR IGNORE INTO phx_calls_done VALUES (?, strftime('%s','now'))", (call_id,)).rowcount != 1:
+            return
+    meta = c.get("metadata") or {}
+    an = c.get("call_analysis") or {}
+    d = an.get("custom_analysis_data") or {}
+    cid = meta.get("contact_id", "")
+    name = meta.get("name") or "Phoenix lead"
+    secs = int((c.get("duration_ms") or 0) / 1000)
+    outcome = d.get("outcome") or c.get("disconnection_reason") or "unknown"
+    when = (d.get("appointment_local_datetime") or "").strip()
+    email = (d.get("email") or "").strip().lower() if d.get("email_confident") else ""
+
+    booking = "no booking"
+    if when and cid:
+        try:
+            start = datetime.fromisoformat(when[:16]).replace(tzinfo=ZoneInfo(PHOENIX_TZ))
+            if email:
+                _phx_ghl_pit("PUT", f"/contacts/{cid}", {"email": email})
+            a = _phx_ghl_pit("POST", "/calendars/events/appointments", {
+                "calendarId": PHX_CALENDAR, "locationId": "6b4I6ILHBVcWQYlmPj3i", "contactId": cid,
+                "assignedUserId": PHX_CAL_USER, "startTime": start.isoformat(),
+                "endTime": (start + timedelta(minutes=30)).isoformat(),
+                "title": f"Game plan call: {name}{' / ' + meta['company'] if meta.get('company') else ''}",
+                "appointmentStatus": "confirmed", "ignoreFreeSlotValidation": True, "toNotify": True})
+            boise = start.astimezone(ZoneInfo("America/Boise"))
+            booking = (f"Booked {start:%a %b %-d, %-I:%M %p} Phoenix = {boise:%-I:%M %p} Boise"
+                       if a.ok else f"BOOKING FAILED ({a.status_code}), book manually: {when} Phoenix time")
+            if a.ok:
+                o = _phx_ghl_pit("GET", f"/opportunities/search?location_id=6b4I6ILHBVcWQYlmPj3i&contact_id={cid}").json()
+                for opp in o.get("opportunities", []):
+                    if opp.get("pipelineId") == PHOENIX_PIPELINE:
+                        _phx_ghl_pit("PUT", f"/opportunities/{opp['id']}", {"pipelineStageId": PHOENIX_BOOKED_STAGE_ID})
+        except Exception as e:
+            booking = f"BOOKING FAILED ({e}), book manually: {when} Phoenix time"
+
+    summary = an.get("call_summary") or ""
+    if cid:
+        _phx_ghl_pit("POST", f"/contacts/{cid}/notes", {"body": f"AI call ({secs}s): {outcome}\n{booking}\n\n{summary}"})
+    talked = secs >= 15 or when or d.get("email")
+    print(f"[Meta Leads] Phoenix AI call {call_id}: {outcome}, {secs}s, {booking}")
+    if not talked or not RESEND_API_KEY:
+        return
+    subj = f"{'AI BOOKED' if 'Booked' in booking else 'AI call: ' + outcome}: {name} ({secs}s)"
+    rows = [("Outcome", outcome), ("Booking", booking), ("Email", d.get("email") or "-"),
+            ("Call back", d.get("callback_time") or "-"), ("Summary", summary), ("Length", f"{secs}s")]
+    rec = c.get("recording_url")
+    body = ('<div style="font-family:-apple-system,Arial;font-size:15px;line-height:1.5;max-width:620px">'
+            f'<h2 style="margin:0 0 16px">{_h.escape(subj)}</h2><table cellpadding="8" style="border-collapse:collapse">'
+            + "".join(f'<tr><td style="color:#888;vertical-align:top">{k}</td><td>{_h.escape(str(v))}</td></tr>' for k, v in rows)
+            + (f'<tr><td style="color:#888">Recording</td><td><a href="{_h.escape(rec)}">listen</a></td></tr>' if rec else "")
+            + '</table><h3>Transcript</h3>'
+            f'<pre style="white-space:pre-wrap;font-family:inherit;color:#333">{_h.escape(c.get("transcript") or "")}</pre></div>')
+    requests.post("https://api.resend.com/emails", timeout=15, headers={"Authorization": f"Bearer {RESEND_API_KEY}"},
+                  json={"from": NOTIFY_FROM, "to": [NOTIFY_EMAIL], "subject": subj, "html": body})
+
+
+@meta_leads_bp.route("/webhooks/retell-phoenix", methods=["POST"])
+def retell_phoenix():
+    data = request.get_json(silent=True) or {}
+    call_id = (data.get("call") or {}).get("call_id")
+    if data.get("event") == "call_analyzed" and call_id and os.environ.get("RETELL_API_KEY"):
+        threading.Thread(target=lambda: _safe(_phx_handle_call, call_id), daemon=True).start()
+    return jsonify({"ok": True})
+
+
+def _safe(fn, *a):
+    try:
+        fn(*a)
+    except Exception as e:
+        print(f"[Meta Leads] {fn.__name__} failed: {e}")
