@@ -282,7 +282,10 @@ def _phx_place_call(info):
         _phx_queue_call(info)
         return False
     v = {k: info.get(k) or "unknown" for k in ("first_name", "company_name", "work", "job_size", "headache", "capacity")}
-    v["today"] = datetime.now(ZoneInfo(PHOENIX_TZ)).strftime("%A, %B %-d, %Y")
+    from datetime import timedelta
+    now = datetime.now(ZoneInfo(PHOENIX_TZ))
+    v["today"] = now.strftime("%A, %B %-d, %Y")
+    v["upcoming_days"] = "; ".join((now + timedelta(days=i)).strftime("%A %B %-d") for i in range(1, 15))
     try:
         r = requests.post("https://api.retellai.com/v2/create-phone-call", timeout=15,
                           headers={"Authorization": f"Bearer {key}"},
