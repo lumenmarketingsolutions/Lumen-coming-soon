@@ -65,7 +65,7 @@ PHOENIX_FORMS = {"2425443864870699", "1531765508865481", "1716142946552158"}  # 
 PHOENIX_TAGS = ["meta lead form", "phoenix landscapers"]
 PHOENIX_TZ = "America/Phoenix"
 PHOENIX_PIPELINE = "SIdw3iRc9iSN3x8x5SsQ"  # "Lumen Website" pipeline
-PHOENIX_STAGE_NAME = "Lumen Ad - New Lead"  # stage added Dec 23 2026, right after New Lead
+PHOENIX_STAGE_ID = "895de92a-5494-47f3-905b-e54ad4c0bee4"  # "Lumen Ad - New Lead", added Dec 23 2026 after New Lead
 _PHX_KEYS = {  # option keys -> labels, in case Meta returns keys instead of labels
     "work_0": "Patios, walls and hardscape", "work_1": "Landscape design and install", "work_2": "Mowing and maintenance",
     "work_3": "I don't own a landscape company",
@@ -288,14 +288,17 @@ def _process_phoenix(leadgen_id):
             note = "Meta lead form (Phoenix landscapers)\n" + "\n".join(f"{k}: {v}" for k, v in answers) + f"\nAd: {ad_name}"
             _ghl("POST", f"/contacts/{cid}/notes", loc, version="2021-07-28", json={"body": note})
             try:
-                p = _ghl("GET", "/opportunities/pipelines", loc, version="2021-07-28", params={"locationId": loc}).json()
-                pl = next((x for x in p.get("pipelines", []) if x.get("id") == PHOENIX_PIPELINE), None)
-                if pl and pl.get("stages"):
-                    stage = next((st["id"] for st in pl["stages"] if st.get("name") == PHOENIX_STAGE_NAME), pl["stages"][0]["id"])
-                    _ghl("POST", "/opportunities/", loc, version="2021-07-28", json={
-                        "locationId": loc, "pipelineId": PHOENIX_PIPELINE, "pipelineStageId": stage,
+                # Private integration token (same one lumen_site.py uses); the OAuth app token can't create opportunities
+                body = {"locationId": loc, "pipelineId": PHOENIX_PIPELINE, "pipelineStageId": PHOENIX_STAGE_ID,
                         "contactId": cid, "name": f"{name} ({company or 'Phoenix landscaper'})", "status": "open",
-                        "source": "Meta lead form"})
+                        "source": "Meta lead form"}
+                pit = os.environ.get("GHL_MK7_PIT", "")
+                if pit:
+                    o = requests.post("https://services.leadconnectorhq.com/opportunities/", json=body, timeout=15,
+                                      headers={"Authorization": f"Bearer {pit}", "Version": "2021-07-28", "Accept": "application/json"})
+                else:
+                    o = _ghl("POST", "/opportunities/", loc, version="2021-07-28", json=body)
+                print(f"[Meta Leads] Phoenix opportunity: HTTP {o.status_code} {o.text[:200]}")
             except Exception as e:
                 print(f"[Meta Leads] Phoenix opportunity failed: {e}")
 
