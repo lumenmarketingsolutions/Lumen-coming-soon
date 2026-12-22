@@ -61,7 +61,7 @@ FIRST_TEXT_DEFAULT = "Hey {first}, it's Kendall from Lumen Marketing Solutions. 
 
 # Phoenix landscapers campaign (Dec 2026): our own form, no GHL Facebook sync, so we create the contact,
 # email Kendall and send the first text ourselves. Texts only go out 8am to 8pm Phoenix time.
-PHOENIX_FORMS = {"2425443864870699", "1531765508865481"}  # v1, v2 (adds AI voice call consent)
+PHOENIX_FORMS = {"2425443864870699", "1531765508865481", "1716142946552158"}  # v1, v2, v3 (live)
 PHOENIX_TAGS = ["meta lead form", "phoenix landscapers"]
 PHOENIX_TZ = "America/Phoenix"
 PHOENIX_PIPELINE = "SIdw3iRc9iSN3x8x5SsQ"  # "Lumen Website" pipeline, first stage = New Lead
