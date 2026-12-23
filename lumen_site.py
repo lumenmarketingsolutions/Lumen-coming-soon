@@ -204,7 +204,7 @@ def lumen_inquiry():
     d = request.get_json(silent=True) or {}
     g = lambda k, n=300: str(d.get(k) or "").strip()[:n]
     name, email, phone = g("name"), g("email"), g("phone", 40)
-    if not name or "@" not in email:
+    if not name or len("".join(c for c in phone if c.isdigit())) < 10:  # email is optional now: the booking calendar asks for it
         return jsonify({"ok": False, "error": "missing"}), 400
     ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "").split(",")[0].strip()
     ua = (request.headers.get("User-Agent") or "")[:300]
