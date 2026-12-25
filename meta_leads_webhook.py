@@ -270,8 +270,53 @@ def _phx_e164(phone):
     return None
 
 
+PHX_VM_TEXTED = ("Hey {first}, this is John with Lumen. You filled out our form about getting more landscape jobs, "
+                 "so I wanted to reach out real quick. We just sent you a text, so whenever you get a sec, reply there "
+                 "and we'll find a time that works. Happy holidays!")
+PHX_VM_NO_TEXT = ("Hey {first}, this is John with Lumen. You filled out our form about getting more landscape jobs, "
+                  "so I wanted to reach out real quick. We'll try you again soon. Happy holidays!")
+
+
+def _phx_text_status(contact_id):
+    """Latest outbound SMS status for this contact in GHL: delivered, sent, pending, failed, undelivered, or None."""
+    from ghl_sms_provider import _ghl
+    loc = os.environ.get("GHL_SMS_LOCATION_ID", "6b4I6ILHBVcWQYlmPj3i")
+    try:
+        c = _ghl("GET", "/conversations/search", loc, params={"locationId": loc, "contactId": contact_id}).json()
+        convs = c.get("conversations") or []
+        if not convs:
+            return None
+        m = _ghl("GET", f"/conversations/{convs[0]['id']}/messages", loc, params={"limit": 20}).json()
+        for x in (m.get("messages") or {}).get("messages") or []:
+            if x.get("direction") == "outbound" and "SMS" in str(x.get("messageType")):
+                return (x.get("status") or "pending").lower()
+    except Exception as e:
+        print(f"[Meta Leads] Phoenix text check failed for {contact_id}: {e}")
+    return None
+
+
+def _phx_confirm_text(info):
+    """Before the AI call: make sure the first text really went out. Resends once if it didn't. True = text is out."""
+    import time
+    cid = info.get("contact_id")
+    for attempt in range(2):
+        for _ in range(4):
+            s = _phx_text_status(cid)
+            if s in ("delivered", "sent"):
+                return True
+            if s in ("failed", "undelivered", None):
+                break
+            time.sleep(10)  # still pending, give the carrier a moment
+        if attempt == 0 and info.get("text"):
+            print(f"[Meta Leads] Phoenix text to {cid} not out (status {s}), resending before the call")
+            _phx_send_text(cid, info["text"])
+            time.sleep(15)
+    print(f"[Meta Leads] Phoenix text to {cid} NOT confirmed, voicemail will not mention a text")
+    return False
+
+
 def _phx_place_call(info):
-    """Start the Retell call now. info: contact_id, phone, first_name, company_name, work, job_size, headache, capacity."""
+    """Start the Retell call now. info: contact_id, phone, first_name, company_name, work, job_size, headache, capacity, text."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
     key = os.environ.get("RETELL_API_KEY", "")
@@ -281,7 +326,12 @@ def _phx_place_call(info):
     if not _phx_in_hours():
         _phx_queue_call(info)
         return False
+    texted = _phx_confirm_text(info)
     v = {k: info.get(k) or "unknown" for k in ("first_name", "company_name", "work", "job_size", "headache", "capacity")}
+    fn = info.get("first_name") if info.get("first_name") not in (None, "", "there") else ""
+    vm = (PHX_VM_TEXTED if texted else PHX_VM_NO_TEXT).format(first=fn).replace("Hey , ", "Hey, ")
+    v["voicemail_line"] = vm
+    v["text_sent"] = "yes" if texted else "no"
     from datetime import timedelta
     now = datetime.now(ZoneInfo(PHOENIX_TZ))
     v["today"] = now.strftime("%A, %B %-d, %Y")
@@ -391,13 +441,14 @@ def _process_phoenix(leadgen_id):
 
         # AI call about a minute after the text (only forms whose consent covers automated calls)
         called = "no"
+        text = text if (cid and not not_owner and phone) else ""
         e164 = _phx_e164(phone)
         if cid and not not_owner and e164 and str(lead.get("form_id")) in PHX_CALL_FORMS:
             if not os.environ.get("RETELL_API_KEY"):
                 called = "no (RETELL_API_KEY not set on the server)"
             else:
                 info = {"contact_id": cid, "phone": e164, "name": name, "first_name": first or "there",
-                        "company_name": company, "work": work, "job_size": size, "headache": headache, "capacity": capacity}
+                        "company_name": company, "work": work, "job_size": size, "headache": headache, "capacity": capacity, "text": text}
                 if _phx_in_hours():
                     _phx_schedule_call(info)
                     called = "yes, AI call in about 1 minute"
