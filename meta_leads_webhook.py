@@ -426,9 +426,9 @@ def _process_phoenix(leadgen_id):
             except Exception as e:
                 print(f"[Meta Leads] Phoenix opportunity failed: {e}")
 
-        # First text (not to people who say they don't own a landscape company)
-        texted = "no (not an owner)" if not_owner else "no (GHL contact failed)"
-        if cid and not not_owner and phone:
+        # First text to every lead (most "not an owner" picks are owners who tapped the wrong answer)
+        texted = "no (GHL contact failed)"
+        if cid and phone:
             fn = first or "there"
             h = _PHX_HEADACHE.get(headache)
             text = PHX_TEXT.format(first=fn, headache=h) if h else PHX_TEXT_DEFAULT.format(first=fn)
@@ -441,9 +441,9 @@ def _process_phoenix(leadgen_id):
 
         # AI call about a minute after the text (only forms whose consent covers automated calls)
         called = "no"
-        text = text if (cid and not not_owner and phone) else ""
+        text = text if (cid and phone) else ""
         e164 = _phx_e164(phone)
-        if cid and not not_owner and e164 and str(lead.get("form_id")) in PHX_CALL_FORMS:
+        if cid and e164 and str(lead.get("form_id")) in PHX_CALL_FORMS:
             if not os.environ.get("RETELL_API_KEY"):
                 called = "no (RETELL_API_KEY not set on the server)"
             else:
