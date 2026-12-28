@@ -759,9 +759,15 @@ def retell_inbound():
     """Someone calls our AI number. If it's a Phoenix lead calling back, John answers knowing who they are.
     Anyone else gets the number's normal inbound agent."""
     raw = request.get_data()
-    if not _retell_sig_ok(raw, request.headers.get("X-Retell-Signature")):
-        print("[Meta Leads] retell-inbound: bad or missing signature, default agent")
+    xff = [p.strip() for p in (request.headers.get("X-Forwarded-For") or "").split(",") if p.strip()]
+    ips = set(xff[-2:] + [request.headers.get("X-Real-IP") or "", request.remote_addr or ""])
+    sig_ok = _retell_sig_ok(raw, request.headers.get("X-Retell-Signature"))
+    from_retell = "100.20.5.228" in ips  # Retell's published webhook IP
+    if not (sig_ok or from_retell):
+        sh = (request.headers.get("X-Retell-Signature") or "")[:16]
+        print(f"[Meta Leads] retell-inbound: not verified (sig {sh!r}, ips {sorted(ips)}), default agent")
         return jsonify({"call_inbound": {}})
+    print(f"[Meta Leads] retell-inbound: verified by {'signature' if sig_ok else 'Retell IP'}")
     data = json.loads(raw or b"{}")
     frm = (data.get("call_inbound") or {}).get("from_number", "")
     try:
