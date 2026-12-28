@@ -706,6 +706,90 @@ def retell_phoenix():
     return jsonify({"ok": True})
 
 
+def _retell_sig_ok(raw, header):
+    """X-Retell-Signature: v=<ms>,d=<hex hmac_sha256(body + v, api key)>."""
+    import hmac, hashlib, time
+    key = os.environ.get("RETELL_API_KEY", "")
+    try:
+        parts = dict(p.split("=", 1) for p in (header or "").split(","))
+        ts, dig = parts["v"], parts["d"]
+        if abs(time.time() * 1000 - int(ts)) > 5 * 60 * 1000:
+            return False
+        want = hmac.new(key.encode(), raw + ts.encode(), hashlib.sha256).hexdigest()
+        return bool(key) and hmac.compare_digest(want, dig)
+    except Exception:
+        return False
+
+
+def _phx_lookup_caller(phone):
+    """A Phoenix ad lead calling our AI number back: their GHL contact and form answers, or None."""
+    d = "".join(c for c in phone or "" if c.isdigit())[-10:]
+    pit = os.environ.get("GHL_MK7_PIT", "")
+    if len(d) != 10 or not pit:
+        return None
+    loc = os.environ.get("GHL_SMS_LOCATION_ID", "6b4I6ILHBVcWQYlmPj3i")
+    h = {"Authorization": f"Bearer {pit}", "Version": "2021-07-28", "Accept": "application/json"}
+    r = requests.get("https://services.leadconnectorhq.com/contacts/", headers=h, timeout=4,
+                     params={"locationId": loc, "query": d}).json()
+    c = next((c for c in r.get("contacts") or []
+              if "".join(x for x in c.get("phone") or "" if x.isdigit())[-10:] == d
+              and "phoenix landscapers" in [t.lower() for t in c.get("tags") or []]), None)
+    if not c:
+        return None
+    info = {"contact_id": c["id"], "first_name": (c.get("firstName") or "").strip().title() or "there",
+            "name": f"{c.get('firstName') or ''} {c.get('lastName') or ''}".strip(), "company_name": c.get("companyName") or "unknown"}
+    try:
+        notes = requests.get(f"https://services.leadconnectorhq.com/contacts/{c['id']}/notes", headers=h, timeout=4).json()
+        for n in notes.get("notes") or []:
+            body = n.get("body") or ""
+            if body.startswith("Meta lead form (Phoenix"):
+                for line in body.splitlines():
+                    k, _, v = line.partition(": ")
+                    key = {"Work": "work", "Job size": "job_size", "Headache": "headache", "Room for work": "capacity"}.get(k)
+                    if key:
+                        info[key] = v
+                break
+    except Exception:
+        pass
+    return info
+
+
+@meta_leads_bp.route("/webhooks/retell-inbound", methods=["POST"])
+def retell_inbound():
+    """Someone calls our AI number. If it's a Phoenix lead calling back, John answers knowing who they are.
+    Anyone else gets the number's normal inbound agent."""
+    raw = request.get_data()
+    if not _retell_sig_ok(raw, request.headers.get("X-Retell-Signature")):
+        print("[Meta Leads] retell-inbound: bad or missing signature, default agent")
+        return jsonify({"call_inbound": {}})
+    data = json.loads(raw or b"{}")
+    frm = (data.get("call_inbound") or {}).get("from_number", "")
+    try:
+        info = _phx_lookup_caller(frm)
+    except Exception as e:
+        print(f"[Meta Leads] retell-inbound lookup failed: {e}")
+        info = None
+    if not info:
+        return jsonify({"call_inbound": {}})
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo(PHOENIX_TZ))
+    fn = info["first_name"] if info["first_name"] != "there" else ""
+    v = {k: info.get(k) or "unknown" for k in ("first_name", "company_name", "work", "job_size", "headache", "capacity")}
+    v.update({"today": now.strftime("%A, %B %-d, %Y"),
+              "upcoming_days": "; ".join((now + timedelta(days=i)).strftime("%A %B %-d") for i in range(1, 15)),
+              "inbound": "yes", "callback": "yes", "form_age": "recently", "text_sent": "yes",
+              "form_line": "We reached out about the form you filled out on Facebook about getting more landscape jobs."})
+    print(f"[Meta Leads] retell-inbound: Phoenix lead {info['contact_id']} calling back, John answers")
+    return jsonify({"call_inbound": {
+        "override_agent_id": PHX_RETELL_AGENT,
+        "dynamic_variables": v,
+        "metadata": {"source": "phoenix_lead", "direction": "inbound", "contact_id": info["contact_id"],
+                     "name": info.get("name", ""), "company": info.get("company_name", "")},
+        "agent_override": {"retell_llm": {"start_speaker": "agent",
+                                          "begin_message": f"Hey{' ' + fn if fn else ''}, this is John with Lumen! Thanks for calling us back."}}}})
+
+
 def _safe(fn, *a):
     try:
         fn(*a)
